@@ -1,0 +1,10 @@
+node_modules/
+dist/
+.toolchain/
+*.tsbuildinfo
+vite.config.js
+vite.config.d.ts
+shots/
+.chrome-profile*/
+.cdp-profile*/
+.DS_Store

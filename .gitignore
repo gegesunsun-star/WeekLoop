@@ -1,0 +1,18 @@
+# dependencies
+node_modules/
+.pnpm-store/
+
+# build output
+dist/
+*.tsbuildinfo
+vite.config.js
+vite.config.d.ts
+
+# local toolchain / browser profiles
+.toolchain/
+.chrome-*/
+.cdp-profile*/
+
+# system
+.DS_Store
+*.local

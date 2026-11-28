@@ -1,0 +1,371 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>WeekLoop self-test</title>
+<style>
+  body { font: 13px/1.6 ui-monospace, Menlo, monospace; background: #14171a; color: #d9d4c7; padding: 24px; }
+  h1 { font-size: 15px; letter-spacing: .08em; color: #9ad3bd; }
+  .pass { color: #7fd1a8; } .fail { color: #ff9c85; font-weight: 700; }
+  pre { white-space: pre-wrap; margin: 0; }
+  .sum { margin-top: 14px; padding-top: 10px; border-top: 1px solid #333; color: #c8c2b4; }
+</style>
+</head>
+<body>
+<h1>WEEKLOOP · DOMAIN SELF-TEST</h1>
+<pre id="out"></pre>
+<script src="js/util.js"></script>
+<script src="js/parse.js"></script>
+<script src="js/data.js"></script>
+<script>
+(function () {
+  var U = WL.util, P = WL.parse, st = WL.store;
+  var KEY = 'weekloop.prototype.v1';
+  var SNAPSHOT = localStorage.getItem(KEY);
+  var out = document.getElementById('out');
+  var pass = 0, fail = 0;
+
+  function fresh() {
+    if (SNAPSHOT == null) localStorage.removeItem(KEY); else localStorage.setItem(KEY, SNAPSHOT);
+    st.load();
+  }
+  function ok(name, cond, detail) {
+    if (cond) { pass++; out.textContent += 'PASS  ' + name + '\n'; }
+    else { fail++; out.textContent += 'FAIL  ' + name + (detail ? '  →  ' + detail : '') + '\n'; }
+  }
+  function eq(name, a, b) { ok(name, JSON.stringify(a) === JSON.stringify(b), 'got ' + JSON.stringify(a) + ', want ' + JSON.stringify(b)); }
+  function test(name, fn) {
+    try { fresh(); fn(); }
+    catch (e) { fail++; out.textContent += 'ERROR ' + name + '  →  ' + (e && e.message ? e.message : e) + '\n'; }
+  }
+
+  test('ISO 周：跨年周与周范围', function () {
+    var wk = U.isoWeekKey('2026-01-01');
+    eq('2026-01-01 → 2026-W01', wk, '2026-W01');
+    eq('W48 的周一是 2026-11-23', U.weekDays('2026-W48')[0], '2026-11-23');
+    eq('W53 后是 2027-W01', U.weekKeyAdd('2026-W53', 1), '2027-W01');
+  });
+
+  test('快速输入：日期/优先级/标签/预估/长期任务', function () {
+    var r = P.parseInput('明天 交房租 #生活 !2 ~10m', { today: '2026-11-23', longTasks: [] });
+    eq('标题', r.title, '交房租');
+    eq('日期', r.date, '2026-11-24');
+    eq('优先级', r.priority, 2);
+    eq('标签', r.tags, ['生活']);
+    eq('预估', r.estimateMin, 10);
+    var r2 = P.parseInput('下周一 汇报 @毕业论文', { today: '2026-11-23', longTasks: st.S.data.longTasks });
+    eq('下周一是 11-30', r2.date, '2026-11-30');
+    eq('匹配长期任务', r2.longTaskTitle, '写完毕业论文');
+    var r3 = P.parseInput('/inbox 研究配额', { today: '2026-11-23', longTasks: [] });
+    ok('收集箱前缀', r3.inbox && r3.title === '研究配额', r3.title);
+    var r4 = P.parseInput('找老王聊 3 个问题', { today: '2026-11-23', longTasks: [] });
+    ok('数字不误判为日期', r4.date === null, String(r4.date));
+    var r5 = P.parseInput('~1.5h 深度工作', { today: '2026-11-23', longTasks: [] });
+    eq('1.5h → 90 分钟', r5.estimateMin, 90);
+  });
+
+  test('行动清单：预计日期只是投影，不会复制任务', function () {
+    var t = st.addTask({ title: '明天的事', plannedDate: U.keyAdd(st.today(), 1) });
+    eq('明天能看到', st.tasksOn(U.keyAdd(st.today(), 1)).filter(function (x) { return x.id === t.id; }).length, 1);
+    eq('今天看不到', st.tasksOn(st.today()).filter(function (x) { return x.id === t.id; }).length, 0);
+    eq('总行数只 +1', st.tasks().filter(function (x) { return x.title === '明天的事'; }).length, 1);
+  });
+
+  test('完成 / 取消完成会同步周指标', function () {
+    var t = st.addTask({ title: '指标样本', plannedDate: st.today() });
+    var before = st.weekMetrics(st.currentWeek()).done;
+    st.toggleTask(t.id);
+    eq('完成数 +1', st.weekMetrics(st.currentWeek()).done, before + 1);
+    st.toggleTask(t.id);
+    eq('取消后回到原值', st.weekMetrics(st.currentWeek()).done, before);
+  });
+
+  test('逾期不会自动顺延', function () {
+    var k = U.keyAdd(st.today(), -1);
+    var t = st.addTask({ title: '昨天的事', plannedDate: k });
+    ok('出现在逾期列表', st.overdueTasks().some(function (x) { return x.id === t.id; }));
+    st.load();
+    ok('重新打开后仍停在昨天', st.tasksOn(k).some(function (x) { return x.id === t.id; }));
+    ok('没有自动出现在今天', !st.tasksOn(st.today()).some(function (x) { return x.id === t.id; }));
+  });
+
+  test('冻结计划：domain 拒绝修改本周计划', function () {
+    var wk = st.currentWeek();
+    var res = st.setWeekPlan(wk, '偷偷改计划');
+    ok('返回 frozen', res.ok === false && res.reason === 'frozen', JSON.stringify(res));
+    eq('正文没有变化', st.week(wk).planText.indexOf('偷偷改') === -1, true);
+  });
+
+  test('周切换：自动生成新周并沿用上周「下周计划」', function () {
+    var cur = st.currentWeek();
+    var nextText = st.week(cur).nextPlanText;
+    var next = U.weekKeyAdd(cur, 1);
+    st.ensureWeek(next);
+    eq('新周计划来自上周', st.week(next).planText, String(nextText).trim());
+    eq('来源周记录正确', st.week(next).planSourceWeek, cur);
+    eq('上周被封印', st.week(cur).sealed, true);
+    var res = st.setWeekPlan(next, '改不了');
+    ok('新周同样冻结', res.ok === false, JSON.stringify(res));
+  });
+
+  test('复盘：完成必须填「做成了什么」和「下周要改的一件事」', function () {
+    var wk = st.currentWeek();
+    st.saveReview(wk, { q1: '做成了 A', q4: '' });
+    var bad = st.completeReview(wk);
+    ok('缺 q4 时拒绝', bad.ok === false && bad.reason === 'q4', JSON.stringify(bad));
+    st.saveReview(wk, { q1: '做成了 A', q4: '每天先做最重要的事' });
+    var good = st.completeReview(wk);
+    ok('填齐后完成', good.ok === true, JSON.stringify(good));
+    eq('状态 done', st.week(wk).reviewStatus, 'done');
+    st.reopenReview(wk);
+    eq('可以重新打开', st.week(wk).reviewStatus, 'draft');
+  });
+
+  test('本周聚焦：默认提示不落库，写入后才保存', function () {
+    var d = st.dayLog(st.today()) || {};
+    var before = String(d.focusText || '');
+    eq('种子聚焦文本', before.slice(0, 3), '把今天');
+    st.setFocus(st.today(), '');
+    eq('清空后不保留占位符', String((st.dayLog(st.today()) || {}).focusText || ''), '');
+  });
+
+  test('节律：进行中的一周按「截至今天应做」计算达成率', function () {
+    var stt = st.routineWeekStat(st.routines()[0], st.currentWeek());
+    eq('晨间阅读目标按整周 7 天', stt.target, 7);
+    eq('周一应做 1 天', stt.expected, 1);
+    var m = st.weekMetrics(st.currentWeek());
+    eq('节律达成率 3/5 = 60%', m.routineRate, 60);
+  });
+
+  test('节律：跳过不计入分母，补记过去但不能勾未来', function () {
+    var r = st.routines().filter(function (x) { return x.schedule.type === 'daily'; })[0];
+    var before = st.routineWeekStat(r, st.currentWeek());
+    st.skipRoutine(r.id, st.today());
+    var after = st.routineWeekStat(r, st.currentWeek());
+    eq('跳过数 +1', after.skipped, before.skipped + 1);
+    var future = U.keyAdd(st.today(), 1);
+    var beforeFuture = st.tasksOn(future).length;
+    var far = U.keyAdd(future, 1);
+    var beforeFar = st.tasksOn(far).length;
+    st.addTask({ title: '未来样本', plannedDate: far });
+    eq('更远日期只多 1 条', st.tasksOn(far).length, beforeFar + 1);
+    eq('明天不被牵连', st.tasksOn(future).length, beforeFuture);
+  });
+
+  test('长期任务：加权进度与子任务去重', function () {
+    var lt = st.S.data.longTasks.filter(function (x) { return x.id === 'lt_thesis'; })[0];
+    eq('毕业论文进度 3/9 ≈ 33%', st.longProgress(lt), 33);
+    var sub = st.subsOf('lt_thesis').filter(function (s) { return s.status !== 'done'; })[0];
+    var first = st.addSubtaskToToday('lt_thesis', sub.id);
+    ok('第一次加入今天', !!first.task, JSON.stringify(first));
+    var second = st.addSubtaskToToday('lt_thesis', sub.id);
+    ok('第二次被去重拦截', second.duplicate === true, JSON.stringify(second));
+    var t = first.task;
+    st.toggleTask(t.id);
+    eq('完成派生任务 → 子任务完成', st.subsOf('lt_thesis').filter(function (s) { return s.id === sub.id; })[0].status, 'done');
+  });
+
+  test('长期任务：手动态进度不走子任务', function () {
+    var lt = st.S.data.longTasks.filter(function (x) { return x.progressMode === 'manual'; })[0];
+    eq('手动 40%', st.longProgress(lt), 40);
+  });
+
+  test('导出 / 导入：JSON 往返不丢数据', function () {
+    var payload = st.exportJSON();
+    var counts = { tasks: st.tasks().length, weeks: Object.keys(st.S.data.weeks).length, longTasks: st.S.data.longTasks.length };
+    var res = st.importJSON(JSON.parse(JSON.stringify(payload)));
+    ok('导入成功', res.ok === true, JSON.stringify(res));
+    eq('任务数一致', st.tasks().length, counts.tasks);
+    eq('周数一致', Object.keys(st.S.data.weeks).length, counts.weeks);
+  });
+
+
+  test('v1.1 数据：schemaVersion 2，旧 focusDone 会被清掉', function () {
+    eq('schemaVersion', st.S.data.schemaVersion, 2);
+    ok('种子含 focusSessions', Array.isArray(st.S.data.focusSessions) && st.S.data.focusSessions.length >= 2);
+    var d0 = st.S.data.dayLogs[st.today()] || (st.S.data.dayLogs[st.today()] = { date: st.today() });
+    d0.focusDone = true;
+    st.save(); st.load();
+    ok('focusDone 不再存在', !('focusDone' in (st.S.data.dayLogs[st.today()] || {})));
+  });
+
+  test('专注：recordFocus 累加当日与本周（种子 45 → 70 分钟）', function () {
+    var before = st.focusDayStats(st.today());
+    st.recordFocus({ date: st.today(), plannedMin: 25, startedAt: new Date().toISOString(), endedAt: new Date().toISOString(), actualMin: 25 });
+    var after = st.focusDayStats(st.today());
+    eq('番茄 +1', after.count, before.count + 1);
+    eq('分钟 +25', after.minutes, before.minutes + 25);
+    var wk = st.focusWeekStats(st.currentWeek());
+    eq('周专注分钟 70', wk.minutes, 70);
+    eq('周番茄数 3', wk.count, 3);
+    eq('weekMetrics.focusMinutes', st.weekMetrics(st.currentWeek()).focusMinutes, 70);
+  });
+
+  test('专注：时长归属开始日期所在周', function () {
+    var today = st.today();
+    var lastWeekDay = U.keyAdd(U.weekStartKey(today), -1);
+    st.recordFocus({ date: lastWeekDay, plannedMin: 15, startedAt: lastWeekDay + 'T23:00:00', endedAt: lastWeekDay + 'T23:15:00', actualMin: 15 });
+    var m = st.weekMetrics(st.currentWeek());
+    eq('本周专注不含上周', m.focusMinutes, 45);
+    ok('上周会话已入库', st.focusDayStats(lastWeekDay).count === 1);
+  });
+
+  test('节律管理：新增 / 修改适用日期 / 归档 / 恢复', function () {
+    var base = st.routines().length;
+    var res = st.addRoutine({ title: '拉伸 5 分钟', icon: '🧘', timeSlot: 'evening', schedule: { type: 'weekly', days: [1, 4], times: 1 }, startDate: st.today(), endDate: U.keyAdd(st.today(), 14) });
+    ok('新增成功', res.ok === true, JSON.stringify(res));
+    eq('数量 +1', st.routines().length, base + 1);
+    var id = res.routine.id;
+    ok('周一周四可见', st.routineVisibleOn(res.routine, U.keyAdd(U.weekStartKey(st.today()), 3)));
+    ok('周二不可见', !st.routineVisibleOn(res.routine, U.keyAdd(U.weekStartKey(st.today()), 1)));
+    var upd = st.updateRoutine(id, { endDate: U.keyAdd(st.today(), 30), schedule: { type: 'daily', days: [], times: 1 } });
+    ok('修改成功', upd.ok === true, JSON.stringify(upd));
+    ok('改为每天后周二可见', st.routineVisibleOn(upd.routine, U.keyAdd(st.today(), 1)));
+    st.archiveRoutine(id);
+    ok('归档后不在列表', st.routines().every(function (r) { return r.id !== id; }));
+    st.restoreRoutine(id);
+    ok('恢复后回到列表', st.routines().some(function (r) { return r.id === id; }));
+  });
+
+  test('节律管理：校验拒绝空标题 / 无星期 / 日期倒挂', function () {
+    var r1 = st.addRoutine({ title: '', schedule: { type: 'daily' } });
+    eq('空标题被拒', r1.ok, false);
+    var r2 = st.addRoutine({ title: '无星期', schedule: { type: 'weekly', days: [] } });
+    eq('周模式无星期被拒', r2.ok, false);
+    var r3 = st.addRoutine({ title: '日期倒挂', schedule: { type: 'daily' }, startDate: U.keyAdd(st.today(), 5), endDate: st.today() });
+    eq('结束早于开始被拒', r3.ok, false);
+  });
+
+  test('节律管理：起始日期之前不出现', function () {
+    var tomorrow = U.keyAdd(st.today(), 1);
+    var res = st.addRoutine({ title: '明天开始', schedule: { type: 'daily' }, startDate: tomorrow, endDate: null });
+    ok('新增成功', res.ok === true, JSON.stringify(res));
+    ok('今天不出现', st.routinesOn(st.today()).every(function (r) { return r.id !== res.routine.id; }));
+    ok('明天出现', st.routinesOn(tomorrow).some(function (r) { return r.id === res.routine.id; }));
+  });
+
+  test('任务补充描述：note 持久化且可为空', function () {
+    var t = st.tasks().filter(function (x) { return x.status !== 'done'; })[0];
+    st.updateTask(t.id, { note: '重点是空状态与错误提示。' });
+    eq('note 已保存', st.taskById(t.id).note, '重点是空状态与错误提示。');
+    st.updateTask(t.id, { note: null });
+    eq('note 可清除', st.taskById(t.id).note, null);
+  });
+
+  test('导出：包含 focusSessions，schemaVersion 2', function () {
+    var payload = st.exportJSON();
+    eq('导出 schemaVersion', payload.schemaVersion, 2);
+    ok('导出包含 focusSessions', Array.isArray(payload.data.focusSessions) && payload.data.focusSessions.length >= 2);
+    ok('导出不含 focusDone', !JSON.stringify(payload.data.dayLogs || {}).includes('focusDone'));
+  });
+
+  test('链接同步：任务改期同步子任务截止日期', function () {
+    var lt = st.S.data.longTasks[0];
+    var s = st.addSubTask(lt.id, '同步子任务', { dueDate: null });
+    var t = st.addTask({ title: '同步任务', plannedDate: st.today(), longTaskId: lt.id, subTaskId: s.id });
+    var next = U.keyAdd(st.today(), 1);
+    st.updateTask(t.id, { plannedDate: next });
+    eq('子任务截止日期跟随任务', st.S.data.subTasks.find(function (x) { return x.id === s.id; }).dueDate, next);
+  });
+
+  test('链接同步：完成状态双向同步与解除链接', function () {
+    var lt = st.S.data.longTasks[0];
+    var s = st.addSubTask(lt.id, '双向子任务', { dueDate: st.today() });
+    var t = st.addTask({ title: '双向任务', plannedDate: st.today(), longTaskId: lt.id, subTaskId: s.id });
+    st.toggleTask(t.id);
+    eq('任务完成 → 子任务完成', st.S.data.subTasks.find(function (x) { return x.id === s.id; }).status, 'done');
+    st.toggleSubTask(s.id);
+    eq('子任务取消 → 任务取消', st.taskById(t.id).status, 'todo');
+    st.updateTask(t.id, { longTaskId: null, subTaskId: null });
+    ok('解除链接任务仍在', !!st.taskById(t.id));
+    ok('解除链接子任务仍在', !!st.S.data.subTasks.find(function (x) { return x.id === s.id; }));
+  });
+
+  test('链接同步：子任务改截止日期同步任务日期', function () {
+    var lt = st.S.data.longTasks[0];
+    var s = st.addSubTask(lt.id, '改期子任务', { dueDate: st.today() });
+    var t = st.addTask({ title: '改期任务', plannedDate: st.today(), longTaskId: lt.id, subTaskId: s.id });
+    var later = U.keyAdd(st.today(), 2);
+    st.updateSubTask(s.id, { dueDate: later });
+    eq('任务日期跟随子任务', st.taskById(t.id).plannedDate, later);
+  });
+
+  test('链接同步：补充描述随任务写入子任务', function () {
+    var lt = st.S.data.longTasks[0];
+    var s = st.addSubTask(lt.id, '描述子任务', { dueDate: st.today() });
+    var t = st.addTask({ title: '描述任务', plannedDate: st.today(), longTaskId: lt.id, subTaskId: s.id, note: '初始描述' });
+    st.updateTask(t.id, { note: '更新后的描述' });
+    eq('子任务描述跟随任务', st.S.data.subTasks.find(function (x) { return x.id === s.id; }).note, '更新后的描述');
+    eq('linkedTaskForSub 找到任务', st.linkedTaskForSub(s.id).id, t.id);
+  });
+
+  test('解除链接：自动创建的子任务被删除，任务保留', function () {
+    var lt = st.S.data.longTasks[0];
+    var s = st.addSubTask(lt.id, '自动子任务', { linkCreated: true });
+    var t = st.addTask({ title: '自动任务', plannedDate: st.today(), longTaskId: lt.id, subTaskId: s.id });
+    var res = st.unlinkTask(t.id);
+    ok('自动子任务已删除', !!(res.removedSubtask && res.removedSubtask.deletedAt));
+    ok('任务仍在', !!st.taskById(t.id) && !st.taskById(t.id).deletedAt);
+    eq('任务链接字段清空', st.taskById(t.id).subTaskId, null);
+  });
+
+  test('解除链接：已有子任务保留', function () {
+    var lt = st.S.data.longTasks[0];
+    var s = st.addSubTask(lt.id, '已有子任务', { linkCreated: false });
+    var t = st.addTask({ title: '已有任务', plannedDate: st.today(), longTaskId: lt.id, subTaskId: s.id });
+    var res = st.unlinkTask(t.id);
+    ok('已有子任务未删除', !st.S.data.subTasks.find(function (x) { return x.id === s.id; }).deletedAt && !res.removedSubtask);
+  });
+
+  test('删除任务会清理自动创建的子任务', function () {
+    var lt = st.S.data.longTasks[0];
+    var s = st.addSubTask(lt.id, '清理子任务', { linkCreated: true });
+    var t = st.addTask({ title: '清理任务', plannedDate: st.today(), longTaskId: lt.id, subTaskId: s.id });
+    st.deleteTask(t.id);
+    ok('自动子任务随任务删除', !!st.S.data.subTasks.find(function (x) { return x.id === s.id; }).deletedAt);
+  });
+
+  test('删除子任务会解除行动任务关联', function () {
+    var lt = st.S.data.longTasks[0];
+    var s = st.addSubTask(lt.id, '待删子任务', {});
+    var t = st.addTask({ title: '待删任务', plannedDate: st.today(), longTaskId: lt.id, subTaskId: s.id });
+    st.deleteSubTask(s.id);
+    var t2 = st.taskById(t.id);
+    ok('任务未删除', !!t2 && !t2.deletedAt);
+    eq('任务链接已清空', t2.subTaskId, null);
+  });
+
+  test('本周下周计划可编辑，历史周仍封存', function () {
+    var cur = st.currentWeek();
+    st.advanceWeek(1);
+    st.advanceWeek(-1);
+    eq('回到当前周', st.currentWeek(), cur);
+    ok('当前周下周计划可保存', !!st.saveNextPlan(cur, '当前周计划'));
+    eq('历史周已封存拒绝保存', st.saveNextPlan('2026-W47', '不应保存'), null);
+  });
+
+  test('演示时间旅行：下一周会自动生成并冻结', function () {
+    var cur = st.currentWeek();
+    var nextText = st.week(cur).nextPlanText;
+    st.advanceWeek(1);
+    var nw = st.currentWeek();
+    eq('前进一周', nw, U.weekKeyAdd(cur, 1));
+    eq('新周计划沿用上周', st.week(nw).planText, String(nextText).trim());
+    st.advanceWeek(-1);
+    eq('回到本周', st.currentWeek(), cur);
+    st.resetClock();
+    eq('重置时钟', st.today(), U.realTodayKey());
+  });
+
+  // restore the demo data exactly as it was before the tests
+  if (SNAPSHOT == null) localStorage.removeItem(KEY); else localStorage.setItem(KEY, SNAPSHOT);
+
+  var sum = document.createElement('div');
+  sum.className = 'sum';
+  sum.textContent = 'RESULT ' + (fail ? 'FAIL' : 'PASS') + '  ·  ' + pass + ' passed, ' + fail + ' failed';
+  out.appendChild(sum);
+  document.title = 'RESULT ' + (fail ? 'FAIL' : 'PASS');
+})();
+</script>
+</body>
+</html>
